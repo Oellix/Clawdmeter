@@ -135,6 +135,9 @@ static uint8_t anim_msg_idx = 0;
 static uint32_t anim_msg_start = 0;
 #define ANIM_MSG_MS     4000
 
+// Live session count from the BLE payload (-1 = unknown, 0 = idle, >0 = active).
+static int s_active = -1;
+
 static const char* const spinner_frames[] = {
     "\xC2\xB7", "\xE2\x9C\xBB", "\xE2\x9C\xBD",
     "\xE2\x9C\xB6", "\xE2\x9C\xB3", "\xE2\x9C\xA2",
@@ -449,6 +452,8 @@ void ui_init(void) {
 void ui_update(const UsageData* data) {
     if (!data->valid) return;
 
+    s_active = data->active;
+
     int s_pct = (int)(data->session_pct + 0.5f);
 
     lv_label_set_text_fmt(lbl_session_pct, "%d%%", s_pct);
@@ -473,22 +478,32 @@ void ui_tick_anim(void) {
 
     uint32_t now = lv_tick_get();
 
-    if (now - anim_msg_start >= ANIM_MSG_MS) {
-        anim_msg_idx = (anim_msg_idx + 1) % ANIM_MSG_COUNT;
-        anim_msg_start = now;
-    }
-
-    if (now - anim_last_ms >= spinner_ms[anim_spinner_idx]) {
-        anim_last_ms = now;
-        anim_phase = (anim_phase + 1) % SPINNER_PHASES;
-        anim_spinner_idx = (anim_phase < SPINNER_COUNT) ? anim_phase
-                                                        : (SPINNER_PHASES - anim_phase);
-
-        static char buf[80];
-        snprintf(buf, sizeof(buf), "%s %s\xE2\x80\xA6",
-                 spinner_frames[anim_spinner_idx],
-                 anim_messages[anim_msg_idx]);
-        lv_label_set_text(lbl_anim, buf);
+    // Spinner only animates while at least one session is actually
+    // responding — otherwise the device used to suggest "Claude is working"
+    // even when nothing was going on.
+    if (s_active > 0) {
+        if (now - anim_last_ms >= spinner_ms[anim_spinner_idx]) {
+            anim_last_ms = now;
+            anim_phase = (anim_phase + 1) % SPINNER_PHASES;
+            anim_spinner_idx = (anim_phase < SPINNER_COUNT) ? anim_phase
+                                                            : (SPINNER_PHASES - anim_phase);
+            static char buf[32];
+            snprintf(buf, sizeof(buf), "%s %d active",
+                     spinner_frames[anim_spinner_idx], s_active);
+            lv_label_set_text(lbl_anim, buf);
+        }
+    } else {
+        // Static, no animation. Only redraw on state transition so we don't
+        // thrash the label every tick.
+        static int last_shown = -2;
+        if (s_active != last_shown) {
+            last_shown = s_active;
+            lv_obj_set_style_text_color(lbl_anim, COL_DIM, 0);
+            lv_label_set_text(lbl_anim, s_active == 0 ? "idle" : "");
+        } else if (s_active > 0) {
+            // We just transitioned out of idle — restore accent color.
+            lv_obj_set_style_text_color(lbl_anim, COL_ACCENT, 0);
+        }
     }
 }
 

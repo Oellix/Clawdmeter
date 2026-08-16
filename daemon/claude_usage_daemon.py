@@ -14,6 +14,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -25,6 +26,13 @@ DEVICE_NAME = "Claude Controller"
 SERVICE_UUID = "4c41555a-4465-7669-6365-000000000001"
 RX_CHAR_UUID = "4c41555a-4465-7669-6365-000000000002"
 REQ_CHAR_UUID = "4c41555a-4465-7669-6365-000000000004"
+
+# Shared with daemon/hook.py — hook writes session-id timestamps here,
+# we count entries less than ACTIVE_STALE_S old as currently responding.
+# Keep in sync with hook.py STALE_AFTER_S: hook heartbeats keep live turns
+# fresh, so this window only needs to cover the largest gap between events.
+ACTIVE_PATH = Path("/tmp/clawdmeter-active.json")
+ACTIVE_STALE_S = 300
 
 POLL_INTERVAL = 60
 TICK = 5
@@ -48,6 +56,16 @@ API_BODY = {
     "max_tokens": 1,
     "messages": [{"role": "user", "content": "hi"}],
 }
+
+# OAuth token refresh. Claude Code's accessToken lives ~8h; once it expires
+# every poll 401s. We mint a fresh one from the refreshToken via Claude Code's
+# public OAuth client (client_id verified present in the claude CLI bundle).
+# We refresh ONLY when the stored token is within EXPIRY_MARGIN_S of expiry —
+# so when Claude Code is actively refreshing the file we just read its fresh
+# token and never refresh ourselves, avoiding a refresh-token rotation race.
+OAUTH_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+EXPIRY_MARGIN_S = 120
 
 
 def log(msg: str) -> None:
@@ -121,10 +139,140 @@ def _read_token_file() -> str | None:
     return _extract_access_token(raw)
 
 
+def count_active_sessions() -> int:
+    """Number of Claude Code sessions currently mid-response.
+
+    Reads the state file maintained by hook.py. Missing file = 0 (no hook
+    has fired yet, or no Claude Code session ever ran). Malformed file = 0
+    (don't crash the poll loop over a corrupt status file). Entries older
+    than ACTIVE_STALE_S are ignored — a Stop hook can be lost (process kill,
+    network glitch) and we don't want a stuck phantom count forever.
+    """
+    try:
+        state = json.loads(ACTIVE_PATH.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return 0
+    sessions = state.get("sessions", {})
+    if not isinstance(sessions, dict):
+        return 0
+    now = time.time()
+    return sum(
+        1 for ts in sessions.values()
+        if isinstance(ts, (int, float)) and now - ts < ACTIVE_STALE_S
+    )
+
+
 def read_token() -> str | None:
+    # Claude Code refreshes ~/.claude/.credentials.json but not the macOS
+    # Keychain entry, so the Keychain copy goes stale after the first refresh
+    # cycle. Read the file first when present; fall back to the Keychain only
+    # for older Claude Code installs that never wrote the file.
+    if CREDENTIALS_PATH.exists():
+        token = _read_token_file()
+        if token:
+            return token
     if sys.platform == "darwin":
         return _read_token_keychain()
-    return _read_token_file()
+    return None
+
+
+def _write_credentials(full: dict) -> bool:
+    """Atomically write the whole credentials dict back, preserving 0600 mode.
+
+    We write the ENTIRE dict (mcpOAuth + any other top-level keys intact) and
+    only ever mutate full['claudeAiOauth'][{accessToken,refreshToken,expiresAt}].
+    """
+    try:
+        mode = CREDENTIALS_PATH.stat().st_mode & 0o777
+    except OSError:
+        mode = 0o600
+    try:
+        fd, tmp = tempfile.mkstemp(dir=str(CREDENTIALS_PATH.parent), prefix=".cred.")
+        with os.fdopen(fd, "w") as f:
+            json.dump(full, f, indent=2)
+        os.chmod(tmp, mode)
+        os.replace(tmp, CREDENTIALS_PATH)
+        return True
+    except OSError as e:
+        log(f"Credential writeback failed: {e}")
+        return False
+
+
+def _refresh_access_token() -> str | None:
+    """Mint a fresh accessToken from the stored refreshToken and persist it.
+
+    Returns the new access token, or None on any failure — in which case the
+    credentials file is left UNTOUCHED (a 429/5xx must never clobber good
+    state; the only recovery from a half-write would be the backup).
+
+    Rotation note: Anthropic rotates the refresh_token on each use, so we write
+    the new one back immediately to keep credentials.json valid for Claude Code
+    too. We only call this when the file token is actually stale (see
+    get_valid_token), so in practice only one refresher is ever active at a time.
+    """
+    try:
+        full = json.loads(CREDENTIALS_PATH.read_text())
+        rt = full["claudeAiOauth"]["refreshToken"]
+    except (OSError, json.JSONDecodeError, KeyError) as e:
+        log(f"Cannot read refresh token: {e}")
+        return None
+
+    body = {"grant_type": "refresh_token", "refresh_token": rt,
+            "client_id": OAUTH_CLIENT_ID}
+    try:
+        with httpx.Client(timeout=30.0) as http:
+            resp = http.post(OAUTH_TOKEN_URL, json=body,
+                             headers={"User-Agent": "claude-code/2.1.5"})
+    except httpx.HTTPError as e:
+        log(f"Token refresh request failed: {e}")
+        return None
+    if resp.status_code != 200:
+        log(f"Token refresh HTTP {resp.status_code}: {resp.text[:150]}")
+        return None
+
+    data = resp.json()
+    acc = data.get("access_token")
+    new_rt = data.get("refresh_token")
+    exp_in = data.get("expires_in")
+    if not (acc and new_rt and exp_in):
+        log(f"Token refresh: unexpected response keys {list(data.keys())}")
+        return None
+
+    o = full["claudeAiOauth"]
+    o["accessToken"] = acc
+    o["refreshToken"] = new_rt
+    o["expiresAt"] = int(time.time() * 1000) + int(exp_in) * 1000
+    if _write_credentials(full):
+        log("OAuth token refreshed and persisted")
+        return acc
+    return None
+
+
+def _token_expiry_ms() -> int | None:
+    try:
+        full = json.loads(CREDENTIALS_PATH.read_text())
+        return int(full["claudeAiOauth"]["expiresAt"])
+    except (OSError, json.JSONDecodeError, KeyError, ValueError, TypeError):
+        return None
+
+
+def get_valid_token(force_refresh: bool = False) -> str | None:
+    """Return a usable access token, refreshing only when necessary.
+
+    - Token still valid (> EXPIRY_MARGIN_S left) and not forced: use it. While
+      Claude Code is active it keeps the file fresh and we never refresh.
+    - Otherwise refresh via the OAuth endpoint and persist.
+    - Refresh failed: fall back to read_token() (may be stale -> 401, which the
+      caller backs off on rather than hammering).
+    """
+    if not force_refresh:
+        exp = _token_expiry_ms()
+        if exp is not None and exp > (time.time() + EXPIRY_MARGIN_S) * 1000:
+            return read_token()
+    refreshed = _refresh_access_token()
+    if refreshed:
+        return refreshed
+    return read_token()
 
 
 def load_cached_address() -> str | None:
@@ -157,7 +305,7 @@ async def scan_for_device() -> str | None:
     return None
 
 
-async def poll_api(token: str) -> dict | None:
+async def poll_api(token: str) -> tuple[dict | None, int]:
     headers = dict(API_HEADERS_TEMPLATE)
     headers["Authorization"] = f"Bearer {token}"
     try:
@@ -165,10 +313,10 @@ async def poll_api(token: str) -> dict | None:
             resp = await http.post(API_URL, headers=headers, json=API_BODY)
     except httpx.HTTPError as e:
         log(f"API call failed: {e}")
-        return None
+        return None, 0
     if resp.status_code >= 400:
         log(f"API HTTP {resp.status_code}: {resp.text[:200]}")
-        return None
+        return None, resp.status_code
 
     def hdr(name: str, default: str = "0") -> str:
         return resp.headers.get(name, default)
@@ -195,9 +343,10 @@ async def poll_api(token: str) -> dict | None:
         "w": pct(hdr("anthropic-ratelimit-unified-7d-utilization")),
         "wr": reset_minutes(hdr("anthropic-ratelimit-unified-7d-reset")),
         "st": hdr("anthropic-ratelimit-unified-5h-status", "unknown"),
+        "a": count_active_sessions(),
         "ok": True,
     }
-    return payload
+    return payload, 200
 
 
 class Session:
@@ -250,22 +399,40 @@ async def connect_and_run(address: str, stop_event: asyncio.Event) -> bool:
     await session.setup_refresh_subscription()
 
     last_poll = 0.0
+    fail_count = 0
     used_successfully = False
     try:
         while client.is_connected and not stop_event.is_set():
             now = time.time()
-            elapsed = now - last_poll
-            if session.refresh_requested.is_set() or elapsed >= POLL_INTERVAL:
+            # Geometric backoff on consecutive failures: 60s → … → 30min cap,
+            # reset to 60s on the first success. A stuck token (refresh endpoint
+            # rate-limited) must NOT be polled every minute — steady pressure on
+            # a failing auth path is exactly what tripped the abuse limit before.
+            interval = min(POLL_INTERVAL * (2 ** min(fail_count, 5)), 1800)
+            if session.refresh_requested.is_set() or (now - last_poll) >= interval:
                 session.refresh_requested.clear()
-                token = read_token()
+                # Advance the clock on every ATTEMPT, not just success.
+                last_poll = time.time()
+                sent = False
+                token = get_valid_token()
                 if not token:
                     log("No token; skipping poll")
                 else:
-                    payload = await poll_api(token)
-                    if payload is not None:
-                        if await session.write_payload(payload):
-                            last_poll = time.time()
-                            used_successfully = True
+                    payload, status = await poll_api(token)
+                    if status == 401:
+                        log("401 — forcing token refresh")
+                        new_token = get_valid_token(force_refresh=True)
+                        if new_token and new_token != token:
+                            payload, status = await poll_api(new_token)
+                    if payload is not None and await session.write_payload(payload):
+                        sent = True
+                        used_successfully = True
+                if sent:
+                    fail_count = 0
+                else:
+                    fail_count += 1
+                    nxt = min(POLL_INTERVAL * (2 ** min(fail_count, 5)), 1800)
+                    log(f"poll failed (x{fail_count}); next attempt in ~{nxt}s")
 
             try:
                 await asyncio.wait_for(session.refresh_requested.wait(), timeout=TICK)
